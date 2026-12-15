@@ -67,4 +67,4 @@ Run these in the browser console on x.com:
 If values stay as `—`, scroll a little so X makes some API calls, then check `__xps.status()` and open an issue with its output.
 
 ## Credits & license
-Reading view counts from API responses is based on the approach of [SamuelZ12/x-view-counts-back](https://github.com/SamuelZ12/x-view-counts-back) (MIT). Licensed under the MIT License — see [LICENSE](LICENSE).
+Licensed under the MIT License — see [LICENSE](LICENSE).
