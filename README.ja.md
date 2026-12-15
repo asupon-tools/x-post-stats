@@ -17,6 +17,9 @@ Xの仕様変更で、インプレッション数が一覧から消えました�
 
 Xの表示言語に合わせて、日本語のときは日本語、それ以外は英語で表示します。
 
+以下のようなイメージです。
+<img width="584" height="452" alt="image" src="https://github.com/user-attachments/assets/45c7038e-1a17-4a41-a860-895d5ae0823d" />
+
 ## 動作確認済み環境
 - Microsoft Edge(通常ウィンドウ / InPrivate)
 - Google Chrome
