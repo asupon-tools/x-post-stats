@@ -17,6 +17,10 @@ Icon + number, aligned under X's own action icons (hover an icon to see its name
 
 The UI follows X's display language: Japanese when X is set to Japanese, English otherwise.
 
+
+It looks something like this.
+<img width="584" height="452" alt="image" src="https://github.com/user-attachments/assets/45c7038e-1a17-4a41-a860-895d5ae0823d" />
+
 ## Tested on
 - Microsoft Edge (normal and InPrivate window)
 - Google Chrome
