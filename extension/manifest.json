@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "X Post Stats in Timeline",
-  "version": "1.0.0",
+  "version": "1.0.4",
   "description": "Xのタイムラインに、インプレッション・エンゲージメント・ブックマーク・プロフィールアクセスなどを表示します。 / Shows post analytics under your posts in the X timeline.",
   "icons": { "128": "icon128.png" },
   "content_scripts": [

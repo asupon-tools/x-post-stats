@@ -4,6 +4,7 @@
 //  - エンゲージメント/プロフィールアクセス/詳細クリック: 自分のポストのみ
 //      (1) アナリティクス画面を開いたときのAPIレスポンス/画面表示を読み取って保存
 //      (2) 一度アナリティクスを開くと、そのリクエストを雛形にして他の自分のポスト分を低速で自動取得
+// 参考: SamuelZ12/x-view-counts-back (MIT)
 (function () {
   "use strict";
   if (window.__xps) return;
@@ -19,6 +20,10 @@
     pauseMs: 15 * 60 * 1000,// エラー時の一時停止
     maxStore: 3000,
   };
+  const VERSION = "1.0.4";
+  let lastError = null;
+  const counters = { views: 0, bookmarks: 0 };
+  const opLog = new Map(); // 直近のAPI操作名 -> {n, views, bookmarks, size, t}
   const STORE_KEY = "xps:v2";
   try { localStorage.removeItem("xps:v1"); localStorage.removeItem("xps:keys:v1"); } catch (_) {}
   const MARK = "data-xps";
@@ -60,6 +65,7 @@
     if (id && v && v.count !== undefined) {
       const n = Number(v.count);
       if (Number.isInteger(n) && n >= 0) {
+        counters.views++;
         views.delete(String(id));
         views.set(String(id), n);
         if (views.size > 5000) views.delete(views.keys().next().value);
@@ -69,6 +75,7 @@
     if (id && bk !== undefined) {
       const b = Number(bk);
       if (Number.isInteger(b) && b >= 0) {
+        counters.bookmarks++;
         bookmarks.delete(String(id)); bookmarks.set(String(id), b);
         if (bookmarks.size > 5000) bookmarks.delete(bookmarks.keys().next().value);
       }
@@ -216,9 +223,33 @@
   const isApi = (raw) => {
     try {
       const u = new URL(raw, location.href);
-      return /^api\.(x|twitter)\.com$/.test(u.hostname) ||
-        (/^(x|twitter)\.com$/.test(u.hostname) && u.pathname.startsWith("/i/api/"));
+      const sub = /^[\w-]+\.(x|twitter)\.com$/.test(u.hostname);
+      return sub || (/^(x|twitter)\.com$/.test(u.hostname) && (u.pathname.startsWith("/i/api/") || u.pathname.startsWith("/graphql/")));
     } catch (_) { return false; }
+  };
+  const netLog = [];
+  const logNet = (m, url, status, ct, len) => {
+    try {
+      const u = new URL(url, location.href);
+      netLog.push([m, u.hostname, u.pathname.split("/").slice(-2).join("/"), status, String(ct || "").split(";")[0], len]);
+      if (netLog.length > 120) netLog.shift();
+    } catch (_) {}
+  };
+  const outline = (root) => {
+    const out = [];
+    const walk = (el, d) => {
+      if (out.length >= 80 || d > 9) return;
+      const tag = el.tagName.toLowerCase();
+      if (tag === "svg" || tag === "img" || tag === "path") { out.push("  ".repeat(d) + tag); return; }
+      const attrs = ["role", "data-testid"].map((k) => (el.getAttribute(k) ? k.replace("data-", "") + "=" + el.getAttribute(k) : "")).filter(Boolean);
+      const al = el.getAttribute("aria-label");
+      if (al) attrs.push("aria=" + al.replace(/\d+/g, "#").slice(0, 24));
+      if (tag === "a") attrs.push("href=" + (el.getAttribute("href") || "").replace(/\d{6,}/g, "ID").slice(0, 30));
+      if (attrs.length || el.children.length > 1 || tag === "time" || tag === "button") out.push("  ".repeat(d) + tag + (attrs.length ? " [" + attrs.join(" ") + "]" : ""));
+      for (const c of el.children) walk(c, d + (attrs.length || el.children.length > 1 ? 1 : 0));
+    };
+    walk(root, 0);
+    return out;
   };
   const headersToObj = (h) => {
     const o = {};
@@ -244,13 +275,23 @@
     if (!text || text.length < 2) return;
     let j;
     try { j = JSON.parse(text); } catch (_) { return; }
+    const v0 = counters.views, b0 = counters.bookmarks;
     harvestViews(j, 0);
+    try {
+      const op = ((req && req.url) || "").split("?")[0].split("/").pop() || "?";
+      const o = opLog.get(op) || { n: 0, views: 0, bookmarks: 0 };
+      o.n++; o.views += counters.views - v0; o.bookmarks += counters.bookmarks - b0; o.size = text.length; o.t = Date.now();
+      opLog.delete(op); opLog.set(op, o);
+      if (opLog.size > 60) opLog.delete(opLog.keys().next().value);
+    } catch (_) {}
     if (req && /TweetActivityQuery/.test(req.url || "")) {
       let u = req.url; try { u = decodeURIComponent(u); } catch (_) {}
       const m = u.match(/"restId":"(\d+)"/);
       if (m) harvestGrid(j, m[1]);
     }
-    if (text.length < 1.5e6) { recent.push({ req, text }); if (recent.length > 25) recent.shift(); }
+    if (text.length < 1.5e6 && text.length >= 300 && !/live_pipeline|fleetline|avatar_content|BadgeCounts/.test((req && req.url) || "")) {
+      recent.push({ req, text }); if (recent.length > 25) recent.shift();
+    }
     if (ANALYTICS_RE.test(text) || (text.length < 50000 && [...learned].some((k) => text.toLowerCase().indexOf(k) !== -1))) {
       const pid = pageAnalyticsId() || pendingId();
       harvestAnalytics(j, 0, pid);
@@ -266,6 +307,7 @@
     requested_organic_metrics: ["DetailExpands", "Engagements", "Follows", "Impressions", "LinkClicks", "ProfileVisits"],
     requested_promoted_metrics: ["DetailExpands", "Engagements", "Follows", "Impressions", "LinkClicks", "ProfileVisits", "CostPerFollower"],
   };
+  let GQL_BASE = "https://x.com/i/api/graphql/"; // 通信から学習する(Xが住所を変えても追従)
   let FEATURES = '{"responsive_web_tweet_analytics_m3_enabled":false}';
   try { OP.id = localStorage.getItem(QID_KEY) || OP.id; } catch (_) {}
   let baseHdr = null; // 他のGraphQL通信から学習した認証ヘッダ。メモリ上のみ(保存しない)
@@ -297,13 +339,15 @@
       restId: String(id), from_time: iso(from), to_time: iso(new Date()),
       first_48_hours_time: iso(new Date(from.getTime() + 48 * 3600e3)),
     });
-    return "https://x.com/i/api/graphql/" + OP.id + "/TweetActivityQuery?variables=" +
+    return GQL_BASE + OP.id + "/TweetActivityQuery?variables=" +
       encodeURIComponent(JSON.stringify(vars)) + "&features=" + encodeURIComponent(FEATURES);
   };
   const noteReq = (req) => {
     try {
       const url = req.url || "";
-      if ((req.method || "GET").toUpperCase() !== "GET" || !/\/i\/api\/graphql\//.test(url)) return;
+      if ((req.method || "GET").toUpperCase() !== "GET" || !/\/graphql\//.test(url)) return;
+      const g = url.match(/^(https:\/\/[^/?#]+\/(?:i\/api\/)?graphql\/)/);
+      if (g) GQL_BASE = g[1];
       const h = {};
       for (const k in req.headers) h[k.toLowerCase()] = req.headers[k];
       if (h.authorization) baseHdr = h;
@@ -328,6 +372,7 @@
       try {
         const isReq = typeof Request !== "undefined" && input instanceof Request;
         const url = String(isReq ? input.url : (input && input.href) || input || "");
+        p.then((r) => logNet("F", url, r.status, r.headers.get("content-type"), r.headers.get("content-length"))).catch(() => {});
         if (isApi(url)) {
           const req = {
             url,
@@ -362,6 +407,7 @@
       i.body = typeof body === "string" ? body : null;
       this.addEventListener("load", () => {
         try {
+          logNet("X", i.url, this.status, this.getResponseHeader("content-type"), (this.responseText || "").length);
           if (!isApi(i.url)) return;
           noteReq(i);
           if (this.responseType === "" || this.responseType === "text") onApiText(this.responseText, i);
@@ -434,23 +480,42 @@
       const hh = a && (a.getAttribute("href") || "").split("/")[1];
       if (hh) h = hh.toLowerCase();
     }
+    if (!h) { // data-testidが無い画面: ナビ内の「/ハンドル」だけのリンク(既知のページ名は除く)
+      const ROUTES = new Set(["home", "explore", "notifications", "messages", "i", "settings", "compose", "search", "jobs", "communities", "premium", "grok", "bookmarks", "lists", "topics", "tos", "privacy", "login", "signup", "intent"]);
+      for (const l of document.querySelectorAll('header a[href^="/"], nav a[href^="/"]')) {
+        const m = (l.getAttribute("href") || "").match(/^\/([A-Za-z0-9_]{1,15})$/);
+        if (m && !ROUTES.has(m[1].toLowerCase())) { h = m[1].toLowerCase(); break; }
+      }
+    }
     if (h && h !== meCache) { meCache = h; try { localStorage.setItem(ME_KEY, h); } catch (_) {} }
     return meCache;
   };
   const authorHandle = (article) => {
     const a = article.querySelector('[data-testid="User-Name"] a[href^="/"]');
-    const h = a && (a.getAttribute("href") || "").split("/")[1];
+    let h = a && (a.getAttribute("href") || "").split("/")[1];
+    if (!h) { const info = permalinkInfo(article); h = info && info.handle; } // 投稿へのリンク(/ハンドル/status/ID)から
+    if (!h) { // 最後の手段: 最初のプロフィールリンク(/ハンドル)
+      for (const l of article.querySelectorAll('a[href^="/"]')) {
+        const m = (l.getAttribute("href") || "").match(/^\/([A-Za-z0-9_]{1,15})\/?$/);
+        if (m) { h = m[1]; break; }
+      }
+    }
     return h ? h.toLowerCase() : null;
   };
-  const permalinkId = (article) => {
-    const timed = article.querySelector("a time") && article.querySelector("a time").closest("a");
+  const permalinkInfo = (article) => {
+    const t = article.querySelector("a time");
+    const timed = t && t.closest("a");
     const links = timed ? [timed] : [...article.querySelectorAll('a[href*="/status/"]')];
-    for (const a of links) {
-      const m = (a.getAttribute("href") || "").match(/\/status\/(\d+)(?:\/(?:photo|video)\/\d+)?\/?(?:[?#].*)?$/);
-      if (m) return m[1];
+    for (const l of links) {
+      const href = (l.getAttribute("href") || "").replace(/^https?:\/\/[^/]+/, "");
+      const m = href.match(/^\/([A-Za-z0-9_]{1,15})\/status\/(\d+)(?:\/(?:photo|video)\/\d+)?\/?(?:[?#].*)?$/);
+      if (m) return { handle: m[1].toLowerCase(), id: m[2] };
+      const m2 = href.match(/\/status\/(\d+)(?:\/(?:photo|video)\/\d+)?\/?(?:[?#].*)?$/);
+      if (m2) return { handle: null, id: m2[1] };
     }
     return null;
   };
+  const permalinkId = (article) => { const i = permalinkInfo(article); return i ? i.id : null; };
   const REPLY = '[data-testid="reply"], [aria-label$=". Reply"], [aria-label$="件の返信"], [aria-label="Reply"]';
   // 10万未満はそのまま、以上は「12.3万」「123万」「1.2億」(列幅に収めるため)
   const trim1 = (x) => (Math.round(x * 10) / 10).toString();
@@ -514,6 +579,13 @@
       iconLeft(q('[data-testid="like"], [data-testid="unlike"]')),
       iconLeft(q('[aria-label="Grok actions"], [aria-label="Explain this post"]')),
     ];
+    if (!xs.slice(0, 3).every((x) => Number.isFinite(x))) {
+      const all = [...bar.querySelectorAll(INTERACTIVE)].filter((e) => e.querySelector("svg"));
+      const slots = all.filter((e) => !all.some((o) => o !== e && e.contains(o)));
+      const alt = slots.slice(0, 4).map(iconLeft);
+      while (alt.length < 4) alt.push(NaN);
+      xs.splice(0, 4, ...alt);
+    }
     const ok3 = xs.slice(0, 3).every((x) => Number.isFinite(x)) && xs[1] - xs[0] > 10 && xs[2] - xs[1] > 10;
     let tpl, pad = 0;
     if (ok3) {
@@ -526,25 +598,69 @@
     el.style.paddingLeft = pad + "px";
     el.style.gridTemplateColumns = tpl;
     // Xの回数表示(例: いいね数)の実際のフォントを写す
-    for (const c of bar.querySelectorAll(COUNTED)) {
-      const live = c.querySelector('[data-testid="app-text-transition-container"]') || c;
-      const leaf = [...live.querySelectorAll("span")].find((x) => !x.children.length && x.textContent.trim());
-      if (!leaf) continue;
+    let fontDone = false;
+    const copyFont = (leaf) => {
       const cs = getComputedStyle(leaf);
       if (cs.fontSize) el.style.fontSize = cs.fontSize;
       if (cs.fontFamily) el.style.fontFamily = cs.fontFamily;
       if (cs.lineHeight && cs.lineHeight !== "normal") el.style.lineHeight = cs.lineHeight;
+      fontDone = true;
+    };
+    for (const c of bar.querySelectorAll(COUNTED)) {
+      const live = c.querySelector('[data-testid="app-text-transition-container"]') || c;
+      const leaf = [...live.querySelectorAll("span")].find((x) => !x.children.length && x.textContent.trim());
+      if (!leaf) continue;
+      copyFont(leaf);
       break;
     }
+    if (!fontDone) { // data-testidが無い場合: 数字だけの葉要素から写す
+      const leaf = [...bar.querySelectorAll("span")].find((x) => !x.children.length && /^[\d,.]+[KMB万億]?$/.test(x.textContent.trim()));
+      if (leaf) copyFont(leaf);
+    }
   };
+
+  const ACTIONS = COUNTED + ', [data-testid="bookmark"], [data-testid="removeBookmark"]';
+  const INTERACTIVE = 'button, [role="button"], a[role="link"]';
+  // アクションバー(返信・リポスト・いいね等が並ぶ行)を探す。部品名が変わっても動くよう段階的に探す
+  const findBar = (article) => {
+    const groups = [...article.querySelectorAll('[role="group"]')];
+    let g = groups.filter((x) => x.querySelector(ACTIONS));
+    if (!g.length) g = groups.filter((x) => x.querySelectorAll(INTERACTIVE).length >= 3 && !x.querySelector("article"));
+    return g.length ? g[g.length - 1] : null;
+  };
+
+  const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => schedule()) : null;
+  const watched = new WeakSet();
+
+  let inlineInfo = [];
+  const scanInline = () => {
+    const out = [];
+    try {
+      if (window.__INITIAL_STATE__) harvestViews(window.__INITIAL_STATE__, 0);
+      for (const sc of document.querySelectorAll("script:not([src])")) {
+        const t = sc.textContent || "";
+        if (t.length < 2000) continue;
+        const rec = { len: t.length, head: t.slice(0, 40).replace(/\s+/g, " "), views: /"views"\s*:\s*\{\s*"count"/.test(t), bkm: /bookmark_count/.test(t), harvested: false };
+        try {
+          const i = t.indexOf("{"), k = t.lastIndexOf("}");
+          if (i >= 0 && k > i && (rec.views || rec.bkm)) { harvestViews(JSON.parse(t.slice(i, k + 1)), 0); rec.harvested = true; }
+        } catch (_) {}
+        out.push(rec); if (out.length >= 8) break;
+      }
+    } catch (_) {}
+    inlineInfo = out;
+    schedule();
+  };
+  document.addEventListener("DOMContentLoaded", scanInline);
+  window.addEventListener("load", scanInline);
 
   const draw = () => {
     scrapeDialog();
     const me = myHandle();
     for (const article of document.querySelectorAll("article")) {
-      const bars = [...article.querySelectorAll('[role="group"]')].filter((g) => g.querySelector(REPLY));
-      const bar = bars[bars.length - 1];
+      const bar = findBar(article);
       if (!bar) continue;
+      if (ro && !watched.has(bar)) { watched.add(bar); ro.observe(bar); }
       const id = permalinkId(article);
       let el = bar.parentElement && bar.parentElement.querySelector(":scope > [" + MARK + "]");
       if (!id) { if (el) el.remove(); continue; }
@@ -600,13 +716,42 @@
   function schedule() {
     if (queuedDraw) return;
     queuedDraw = true;
-    setTimeout(() => { queuedDraw = false; try { draw(); } catch (_) {} }, 150);
+    setTimeout(() => {
+      queuedDraw = false;
+      try { draw(); } catch (e) { lastError = String((e && e.stack) || e).slice(0, 600); }
+    }, 150);
   }
 
   window.__xps = {
     dump: () => Object.fromEntries(store),
     template: () => tpl && { method: tpl.method, url: tpl.url, id: tpl.id },
     config: CFG,
+    diag: () => ({
+      version: VERSION, lang: document.documentElement.lang, path: location.pathname,
+      me: myHandle(), gqlBase: GQL_BASE, hasAuthHeaders: !!baseHdr, lastError,
+      fetch: { last: lastStatus, pausedUntil: pausedUntil > Date.now() ? new Date(pausedUntil).toISOString() : null, queue: queue.length },
+      sizes: { views: views.size, bookmarks: bookmarks.size, store: store.size },
+      ops: [...opLog.entries()].slice(-15).map(([k, v]) => [k, v.n, "views:" + v.views, "bkm:" + v.bookmarks]),
+      sw: !!(navigator.serviceWorker && navigator.serviceWorker.controller),
+      inline: inlineInfo,
+      perf: (() => { try { return performance.getEntriesByType("resource").filter((e) => /graphql|\/i\/api\/|api\.(x|twitter)\.com/.test(e.name) && !/live_pipeline|fleetline|BadgeCounts/.test(e.name)).slice(-25).map((e) => [e.initiatorType, e.name.split("?")[0].split("/").slice(-2).join("/"), Math.round(e.decodedBodySize / 1000) + "k"]); } catch (_) { return null; } })(),
+      net: netLog.filter((n) => !/live_pipeline|fleetline|BadgeCounts|hashflags/.test(n[2])).slice(-14),
+      outline: (() => {
+        const a = [...document.querySelectorAll("article")].find((x) => !findBar(x)) || null;
+        return a ? outline(a) : null;
+      })(),
+      articles: [...document.querySelectorAll("article")].slice(0, 6).map((a) => {
+        const id = permalinkId(a), au = authorHandle(a);
+        return {
+          bars: findBar(a) ? 1 : 0,
+          id, author: au, own: !!au && au === myHandle(),
+          imp: id ? (store.get(id) && store.get(id).impressions !== undefined ? store.get(id).impressions : views.get(id)) : null,
+          bkm: id ? bookmarks.get(id) : null, row: !!a.querySelector("[" + MARK + "]"),
+          inStore: id ? store.has(id) : null, queued: id ? queued.has(id) : null,
+          triedAgoSec: id && attempted.get(id) ? Math.round((Date.now() - attempted.get(id)) / 1000) : null,
+        };
+      }),
+    }),
     status: () => ({ hasAuthHeaders: !!baseHdr, queryId: OP.id, queued: queue.length, pausedUntil: pausedUntil > Date.now() ? new Date(pausedUntil).toISOString() : null, last: lastStatus }),
     show: (name) => {
       const r = [...recent].reverse().find((x) => (x.req.url || "").includes(name || "TweetActivityQuery"));
